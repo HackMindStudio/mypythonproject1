@@ -1,0 +1,54 @@
+{
+  "summary": "Step 2 Forge AI: 17/17 backend tests PASSED against the public preview with a LIVE OpenAI GPT-5.4 Mini call via Emergent Universal LLM Key (auth guards, /ai/config shape, conversation CRUD, chat first-turn + continuation with message_count increments, cross-user 404, delete cascade, Step 1 regression). Frontend Forge AI screen loads with empty state, tier row (Free) and 5 actions visible, but the send flow could NOT be exercised via Playwright because the parent BodyForgeApp tab bar (position:absolute, bottom:0, height:82) OVERLAYS the ForgeAICoach input bar — clicks near the input/send button hit the underlying tab (Martial/Profile) instead. This is a real user-facing bug on mobile web preview.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "ForgeAICoach input/send bar occluded by BodyForgeApp tab bar",
+        "issue": "The root screen tab bar (styles.tabBar in /app/frontend/src/BodyForgeApp.tsx line 35, position:absolute bottom:0 height:82) sits on top of the ForgeAICoach inputBar/sendBtn. On the web preview (390x844) the send button and TextInput are behind the tab bar, so taps navigate to Martial/Profile tabs instead of sending the message. Fix: add paddingBottom:82 (or use SafeAreaView/insets) to ForgeAICoach container OR render the tab bar only above non-chat screens.",
+        "testID": "forge-ai-send / forge-ai-input",
+        "priority": "HIGH"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {
+        "screen": "ForgeAICoach",
+        "issues": [
+          "Chat is dark-only by design; light-mode toggle intentionally does not affect it — confirmed OK.",
+          "tier_row text renders 'Free tier · 5 coaching actions ready' — visually rendered but Playwright is_visible returned false; likely offscreen/measurement quirk, not a real bug."
+        ]
+      }
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_forge_ai.py",
+    "/app/backend/tests/test_bodyforge_api.py",
+    "/app/test_reports/pytest/iteration_4.xml",
+    "/app/test_reports/iteration_4_error.png"
+  ],
+  "action_items": [
+    "Fix tab-bar overlay on ForgeAICoach: add paddingBottom (e.g. 90) to the ForgeAICoach root container OR hide the parent tab bar while the coach screen is active. Without this the user cannot tap send/input on mobile.",
+    "After the fix, main agent can self-verify by: open Forge AI tab → tap TextInput → confirm the send button is above the tab bar."
+  ],
+  "critical_code_review_comments": [
+    "server.py: Backend behaves correctly, LLM call actually reaches OpenAI (verified by live pytest, ~5s per turn).",
+    "forge_ai.py: History replay only replays user turns (documented in code) — acceptable tradeoff.",
+    "BodyForgeApp.tsx: entire app is a single 35-line file with an absolute tab bar that leaks into any full-height child screen; consider giving child screens a bottom safe padding prop."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_forge_ai.py",
+    "/app/test_reports/pytest/iteration_4.xml",
+    "/app/test_reports/iteration_4.json"
+  ],
+  "success_rate": {"backend": "100% (17/17)", "frontend": "Partial — empty state + tier row + history sheet + regression tabs OK; send flow blocked by tab-bar overlay"},
+  "seed_data_creation": "Registered fresh TEST_ forge_test_* and forge_ui_* users via /api/auth/register and completed onboarding via PUT /api/profile. No cleanup endpoint exists.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Backend Forge AI endpoints are fully green with live LLM. Only the tab-bar overlay UI bug remains — once fixed, run the ForgeAICoach send/typing/assistant-bubble flow using page.keyboard.type() (not page.fill) because RN Web TextInput ignores fill() in the current expo build.",
+  "rca_of_issue": "Repro: 1) Open app on mobile viewport 390x844. 2) Log in and tap the 'Forge AI' bottom tab. 3) Try to tap the TextInput or the orange send button. Observed: the tab bar sits above (z-order) so taps register on the tab immediately underneath (Martial/Profile). Root cause: BodyForgeApp.tsx tabBar uses position:absolute bottom:0 height:82 with no matching bottom padding inside ForgeAICoach — the coach's inputBar is bottom-anchored to its own container, not offset above the parent tab bar. Mitigation: add paddingBottom:90 to ForgeAICoach root View (or wrap in KeyboardAvoidingView with an offset), or hide the parent tab bar while screen === 'coach'."
+}

@@ -1,39 +1,46 @@
-# BodyForge Mobile PRD
+# BodyForge — Product Requirements
 
-## Problem statement
-Build a premium AI-powered fitness mobile foundation for BodyForge, with Forge AI branding, authentication, onboarding, core navigation, and scalable future modules.
+## What we're building
+BodyForge is a mobile-first, dark-first fitness app. Users sign up, complete a short profile, and land on a 5-tab command center. Step 2 adds **Forge AI**, an in-app coach powered by OpenAI GPT-5.4 Mini via the Emergent Universal LLM Key.
 
-## Architecture
-- Expo React Native mobile client with Expo Router entry, MaterialCommunityIcons, SecureStore session persistence, and a dark-first design system.
-- FastAPI backend using MongoDB, bearer sessions, email/password auth, Emergent-managed Google OAuth exchange, and profile/dashboard APIs.
-- API calls use the configured `EXPO_PUBLIC_BACKEND_URL` and `/api` prefix.
+## Users
+Everyday athletes across all levels (beginner → advanced), across goals (fat loss, muscle gain, running, martial arts, general fitness).
 
-## User personas
-- New fitness users who need guided onboarding and clear starting points.
-- Experienced athletes who want a fast command center for training categories.
-- Future Forge AI users seeking personalized fitness guidance.
+## Step 1 — Foundation (shipped)
+- Email + Google auth, forgot-password stub
+- Onboarding: name / age / height / weight / country / goal / experience / diet
+- 5-tab nav: Home · Fitness · Martial Arts · Forge AI · Profile
+- Home command center with 6 module cards
+- Profile · Settings (light/dark) · Progress · Notifications
+- Backend: FastAPI + MongoDB. All routes prefixed `/api`.
 
-## Core requirements
-- Google and email authentication with forgot-password entry point.
-- Profile onboarding: name, age, height, weight, country, goal, experience, diet.
-- Bottom navigation: Home, Fitness, Martial Arts, AI Coach, Profile.
-- Home cards for Fitness, Nutrition, Running, Martial Arts, Recovery, and AI Coach.
-- Profile, Settings, Progress, Notifications foundation screens.
-- Premium dark-first styling with light-mode preference control.
+## Step 2 — Forge AI Foundation (this iteration)
+- Chat UI on the Forge AI tab (dark-first). Empty state with 4 tap-and-go prompts, Free tier badge, message bubbles, typing indicator, error + retry, new conversation, conversation history sheet with delete.
+- Backend `POST /api/ai/chat` (JWT-authenticated). Persists user + assistant messages. Creates a conversation on the first turn; continues on the same `conversation_id` after.
+- Server-side context injection: profile (goal, level, diet, stats), subscription tier, and learned memory (preferences · goals · takeaways).
+- Strict system prompt (coach persona, no medical diagnosis, safety-first, no prompt exposure, no invented pricing).
+- Mock action schemas surfaced via `/api/ai/config`: create_workout_plan, modify_workout_plan, create_meal_plan, log_workout, set_reminder. Execution is future work.
+- Subscription tier awareness: free (default) / premium / pro with capability lists.
+- Long-term memory refreshed as a background task every 5 user messages.
+- Streaming-ready service interface (single-file swap to `stream_message` when we're ready to SSE).
 
-## Implemented (2026-02-20)
-- Added secure email registration/login sessions and Google OAuth session exchange endpoints.
-- Added onboarding profile persistence and authenticated dashboard/me APIs.
-- Built BodyForge auth, onboarding wizard, five-tab shell, home dashboard, feature foundations, profile, settings, progress, and notifications screens.
-- Preserved icon font prewarming in the root layout.
+## API surface (Step 2 additions)
+- `GET  /api/ai/config`
+- `GET  /api/ai/conversations`
+- `POST /api/ai/conversations`
+- `GET  /api/ai/conversations/{id}`
+- `DEL  /api/ai/conversations/{id}`
+- `POST /api/ai/chat`
 
-## Prioritized backlog
-- P0: Add automated password-reset delivery and production OAuth redirect validation.
-- P1: Add real workout logging, progress charts, reminders, and nutrition data.
-- P1: Connect Forge AI chat and personalized plan generation.
-- P2: Add offline cache, localization, richer motion, and native push notifications.
+## Non-goals (deferred)
+- Real workout / nutrition / running / martial-arts engines
+- Executing AI actions (currently schema-only)
+- Streaming responses (interfaces are ready, transport not switched)
+- Payments / subscription upgrade flow
 
-## Next tasks
-1. Validate OAuth on iOS and Android builds.
-2. Implement workout and progress data models.
-3. Add Forge AI provider integration after product prompts are finalized.
+## Tech
+Expo React Native · FastAPI · MongoDB · `emergentintegrations` (Emergent Universal LLM Key). Model: `openai/gpt-5.4-mini`.
+
+## Verification
+- Backend: 17/17 pytest passed (live LLM call, all AI endpoints + Step 1 regression).
+- Frontend: full chat send flow + history + delete + regression passed on preview.
