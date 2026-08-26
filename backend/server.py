@@ -39,6 +39,11 @@ from fitness_engine import (  # noqa: E402  pylint: disable=wrong-import-positio
     generate_workout,
     recovery_snapshot,
 )
+from security import (  # noqa: E402  pylint: disable=wrong-import-position
+    daily_bucket_key,
+    login_throttle,
+    quota_state,
+)
 
 client = AsyncIOMotorClient(os.environ["MONGO_URL"])
 db = client[os.environ["DB_NAME"]]
@@ -207,8 +212,14 @@ async def root() -> Dict[str, str]:
 @api.post("/auth/register")
 async def register(payload: EmailAuth) -> Dict[str, Any]:
     email = payload.email.lower()
-    if await db.users.find_one({"email": email}, {"_id": 0}):
-        raise HTTPException(409, "An account with this email already exists")
+    existing = await db.users.find_one({"email": email}, {"_id": 0})
+    if existing:
+        # SEC-003: do not reveal whether the account already exists.
+        return {
+            "session_token": None,
+            "user": None,
+            "message": "If your account is new, it's ready. Please sign in.",
+        }
     user = new_user_document(
         email,
         name=payload.name or email.split("@")[0].title(),
@@ -220,12 +231,31 @@ async def register(payload: EmailAuth) -> Dict[str, Any]:
 
 @api.post("/auth/login")
 async def login(payload: EmailAuth) -> Dict[str, Any]:
-    user = await db.users.find_one({"email": payload.email.lower()}, {"_id": 0})
+    email = payload.email.lower()
+    allowed, retry_after = login_throttle.check(email)
+    if not allowed:
+        raise HTTPException(
+            429,
+            "Too many login attempts. Try again shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    user = await db.users.find_one({"email": email}, {"_id": 0})
     if not user or not user.get("password_hash") or not bcrypt.checkpw(
         payload.password.encode(), user["password_hash"].encode()
     ):
+        login_throttle.record_failure(email)
         raise HTTPException(401, "Invalid email or password")
+    login_throttle.reset(email)
     return await issue_session(user)
+
+
+@api.post("/auth/logout")
+async def logout(authorization: Optional[str] = Header(default=None)) -> Dict[str, str]:
+    # SEC-002: revoke the server-side session so a captured token can't outlive logout.
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:]
+        await db.user_sessions.delete_one({"session_token": token})
+    return {"message": "Signed out"}
 
 
 @api.post("/auth/forgot-password")
@@ -329,10 +359,16 @@ async def _memory_refresh(user_id: str, conversation_id: str) -> None:
 async def ai_config(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     user = await current_user(authorization)
     tier = user.get("subscription_tier", "free")
+    _, used, limit = quota_state(user)
     return {
         "subscription": tier_snapshot(tier),
         "actions": ACTION_SCHEMAS,
         "coach_name": "Forge AI",
+        "quota": {
+            "used_today": used,
+            "daily_limit": limit,
+            "remaining": None if not limit else max(0, limit - used),
+        },
         "suggested_prompts": [
             "Build me a 3-day plan I can start this week",
             "How should I warm up before a heavy session?",
@@ -402,6 +438,14 @@ async def ai_chat(payload: ChatRequest, background: BackgroundTasks,
     user = await current_user(authorization)
     now = datetime.now(timezone.utc)
 
+    # SEC-001: enforce the per-tier daily quota BEFORE spending provider tokens.
+    today, count_used, limit = quota_state(user)
+    if limit and count_used >= limit:
+        raise HTTPException(
+            429,
+            f"Daily Forge AI limit reached ({limit} messages). Upgrade or try again tomorrow.",
+        )
+
     # Resolve or create the conversation.
     conv: Optional[Dict[str, Any]] = None
     if payload.conversation_id:
@@ -448,9 +492,10 @@ async def ai_chat(payload: ChatRequest, background: BackgroundTasks,
     )
     try:
         reply_text = await generate_reply(ctx, payload.message, conv["conversation_id"])
-    except Exception as exc:  # pragma: no cover — provider errors
+    except Exception:
+        # SEC-004: never surface provider internals to the client.
         logger.exception("Forge AI generation failed")
-        raise HTTPException(502, f"Forge AI is unavailable right now: {exc}") from exc
+        raise HTTPException(502, "Forge AI is unavailable right now. Please try again in a moment.")
 
     assistant_msg = {
         "message_id": f"msg_{uuid.uuid4().hex[:12]}",
@@ -468,10 +513,14 @@ async def ai_chat(payload: ChatRequest, background: BackgroundTasks,
         {"$set": {"updated_at": assistant_msg["created_at"], "message_count": new_count}},
     )
 
-    # Bump the user's total message count and, on interval, refresh memory.
+    # SEC-001: bump the daily quota bucket + all-time counter atomically.
     new_user_msg_total = (user.get("ai_message_count") or 0) + 1
     await db.users.update_one(
-        {"user_id": user["user_id"]}, {"$set": {"ai_message_count": new_user_msg_total}}
+        {"user_id": user["user_id"]},
+        {"$set": {
+            "ai_message_count": new_user_msg_total,
+            "ai_quota": {"bucket": today, "count": count_used + 1},
+        }},
     )
     if new_user_msg_total % MEMORY_SUMMARY_EVERY == 0:
         background.add_task(_memory_refresh, user["user_id"], conv["conversation_id"])
