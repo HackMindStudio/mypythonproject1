@@ -27,6 +27,18 @@ from forge_ai import (  # noqa: E402  pylint: disable=wrong-import-position
     summarize_memory,
     tier_snapshot,
 )
+from fitness_engine import (  # noqa: E402  pylint: disable=wrong-import-position
+    EQUIPMENT_TIERS,
+    EXERCISES,
+    EXERCISE_BY_ID,
+    MUSCLES,
+    SPLITS,
+    SPLIT_BY_ID,
+    GenerationInput,
+    fitness_snapshot_for_ai,
+    generate_workout,
+    recovery_snapshot,
+)
 
 client = AsyncIOMotorClient(os.environ["MONGO_URL"])
 db = client[os.environ["DB_NAME"]]
@@ -71,6 +83,43 @@ class ChatRequest(BaseModel):
 
 class ConversationCreate(BaseModel):
     title: Optional[str] = None
+
+
+class GenerateWorkoutRequest(BaseModel):
+    split_id: str
+    target_minutes: int = Field(ge=15, le=120)
+    equipment: str  # one of EQUIPMENT_TIERS
+
+
+class SetLog(BaseModel):
+    reps: Optional[int] = None
+    load: Optional[float] = None
+    seconds: Optional[int] = None
+
+
+class ExerciseLog(BaseModel):
+    exercise_id: str
+    sets: List[SetLog] = Field(default_factory=list)
+    skipped: bool = False
+
+
+class CompleteWorkoutRequest(BaseModel):
+    exercises_completed: List[ExerciseLog] = Field(default_factory=list)
+    soreness_report: Dict[str, int] = Field(default_factory=dict)
+    duration_seconds: int = Field(ge=0)
+
+
+class AssessmentSubmit(BaseModel):
+    marker: str  # baseline | month_1 | month_3 | month_6 | year_1
+    pushups_1min: Optional[int] = None
+    squats_1min: Optional[int] = None
+    plank_seconds: Optional[int] = None
+    run_1km_seconds: Optional[int] = None
+    weight_kg: Optional[float] = None
+    measurements: Dict[str, float] = Field(default_factory=dict)  # e.g. {"waist": 82}
+
+
+ASSESSMENT_MARKERS = ("baseline", "month_1", "month_3", "month_6", "year_1")
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +191,9 @@ async def create_indexes() -> None:
     await db.user_sessions.create_index("expires_at", expireAfterSeconds=0)
     await db.ai_conversations.create_index([("user_id", 1), ("updated_at", -1)])
     await db.ai_messages.create_index([("conversation_id", 1), ("created_at", 1)])
+    await db.fitness_workouts.create_index([("user_id", 1), ("created_at", -1)])
+    await db.fitness_workouts.create_index([("user_id", 1), ("status", 1), ("completed_at", -1)])
+    await db.fitness_assessments.create_index([("user_id", 1), ("recorded_at", 1)])
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +444,7 @@ async def ai_chat(payload: ChatRequest, background: BackgroundTasks,
         memory=user.get("ai_memory") or {},
         subscription_tier=user.get("subscription_tier", "free"),
         recent_messages=recent,
+        fitness_snapshot=await _fitness_snapshot_for_user(user["user_id"]),
     )
     try:
         reply_text = await generate_reply(ctx, payload.message, conv["conversation_id"])
@@ -429,6 +482,322 @@ async def ai_chat(payload: ChatRequest, background: BackgroundTasks,
         ),
         "user_message": serialize_message(user_msg),
         "assistant_message": serialize_message(assistant_msg),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fitness Engine
+# ---------------------------------------------------------------------------
+def serialize_workout(w: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "workout_id": w["workout_id"],
+        "status": w.get("status", "planned"),
+        "split_id": w.get("split_id"),
+        "split_label": w.get("split_label"),
+        "muscles_planned": w.get("muscles_planned", []),
+        "muscles_trained": w.get("muscles_trained", []),
+        "exercises_planned": w.get("exercises_planned", []),
+        "exercises_completed": w.get("exercises_completed", []),
+        "target_minutes": w.get("target_minutes"),
+        "duration_seconds": w.get("duration_seconds"),
+        "equipment": w.get("equipment"),
+        "goal": w.get("goal"),
+        "experience": w.get("experience"),
+        "volume_note": w.get("volume_note"),
+        "created_at": (w.get("created_at") or datetime.now(timezone.utc)).isoformat()
+                       if isinstance(w.get("created_at"), datetime) else w.get("created_at"),
+        "started_at": w["started_at"].isoformat() if isinstance(w.get("started_at"), datetime) else w.get("started_at"),
+        "completed_at": w["completed_at"].isoformat() if isinstance(w.get("completed_at"), datetime) else w.get("completed_at"),
+    }
+
+
+async def _recent_workouts(user_id: str, limit: int = 10) -> List[Dict[str, Any]]:
+    cursor = db.fitness_workouts.find(
+        {"user_id": user_id, "status": "completed"}, {"_id": 0}
+    ).sort("completed_at", -1).limit(limit)
+    return await cursor.to_list(length=limit)
+
+
+async def _prior_logs_by_exercise(user_id: str) -> Dict[str, List[Dict[str, Any]]]:
+    workouts = await _recent_workouts(user_id, limit=6)
+    logs: Dict[str, List[Dict[str, Any]]] = {}
+    # oldest first, so progression_target reads the last entry as most recent
+    for w in reversed(workouts):
+        for entry in (w.get("exercises_completed") or []):
+            if entry.get("skipped"):
+                continue
+            logs.setdefault(entry["exercise_id"], []).append(entry)
+    return logs
+
+
+async def _fitness_snapshot_for_user(user_id: str) -> Optional[Dict[str, Any]]:
+    recent = await _recent_workouts(user_id, limit=3)
+    if not recent:
+        # still surface active split & assessment if present
+        pass
+    user = await db.users.find_one({"user_id": user_id}, {"_id": 0, "active_split_id": 1})
+    latest_assessment = await db.fitness_assessments.find_one(
+        {"user_id": user_id}, {"_id": 0}, sort=[("recorded_at", -1)]
+    )
+    snapshot = fitness_snapshot_for_ai(
+        user_id=user_id,
+        recent_workouts=recent,
+        latest_assessment=latest_assessment,
+        active_split_id=(user or {}).get("active_split_id"),
+    )
+    return snapshot
+
+
+@api.get("/fitness/catalog")
+async def fitness_catalog(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    await current_user(authorization)
+    return {
+        "exercises": EXERCISES,
+        "splits": [
+            {k: v for k, v in s.items() if k != "rotation"} | {
+                "days_per_week": s["days_per_week"],
+                "muscles_by_day": s.get("rotation") or [],
+            }
+            for s in SPLITS
+        ],
+        "muscles": MUSCLES,
+        "equipment_tiers": EQUIPMENT_TIERS,
+    }
+
+
+@api.post("/fitness/workouts/generate")
+async def workouts_generate(payload: GenerateWorkoutRequest,
+                            authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    if payload.split_id not in SPLIT_BY_ID:
+        raise HTTPException(400, "Unknown split")
+    if payload.equipment not in EQUIPMENT_TIERS:
+        raise HTTPException(400, "Unknown equipment tier")
+    if not user.get("onboarding_complete"):
+        raise HTTPException(400, "Complete onboarding before generating a workout")
+
+    # Determine day_index from prior workouts on this split.
+    prior_count = await db.fitness_workouts.count_documents(
+        {"user_id": user["user_id"], "split_id": payload.split_id, "status": "completed"}
+    )
+    recent = await _recent_workouts(user["user_id"], limit=10)
+    prior_logs = await _prior_logs_by_exercise(user["user_id"])
+
+    plan = generate_workout(GenerationInput(
+        user_id=user["user_id"],
+        goal=user.get("goal") or "General Fitness",
+        experience=user.get("experience") or "Beginner",
+        equipment=payload.equipment,
+        target_minutes=payload.target_minutes,
+        split_id=payload.split_id,
+        day_index=prior_count,
+        recent_workouts=recent,
+        prior_logs_by_exercise=prior_logs,
+    ))
+
+    workout = {
+        "workout_id": f"wkt_{uuid.uuid4().hex[:12]}",
+        "user_id": user["user_id"],
+        "status": "planned",
+        "split_id": plan["split_id"],
+        "split_label": plan["split_label"],
+        "muscles_planned": plan["muscles_planned"],
+        "exercises_planned": plan["exercises"],
+        "target_minutes": plan["target_minutes"],
+        "equipment": plan["equipment"],
+        "goal": plan["goal"],
+        "experience": plan["experience"],
+        "volume_note": plan["volume_note"],
+        "day_index": plan["day_index"],
+        "created_at": datetime.now(timezone.utc),
+    }
+    await db.fitness_workouts.insert_one(dict(workout))
+    # Remember the active split for AI context
+    await db.users.update_one(
+        {"user_id": user["user_id"]}, {"$set": {"active_split_id": payload.split_id}}
+    )
+    return {"workout": serialize_workout(workout)}
+
+
+@api.post("/fitness/workouts/{workout_id}/start")
+async def workouts_start(workout_id: str,
+                         authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    workout = await db.fitness_workouts.find_one(
+        {"workout_id": workout_id, "user_id": user["user_id"]}, {"_id": 0}
+    )
+    if not workout:
+        raise HTTPException(404, "Workout not found")
+    if workout.get("status") != "planned":
+        raise HTTPException(400, "Workout is not in a startable state")
+    now = datetime.now(timezone.utc)
+    await db.fitness_workouts.update_one(
+        {"workout_id": workout_id},
+        {"$set": {"status": "in_progress", "started_at": now}},
+    )
+    updated = await db.fitness_workouts.find_one({"workout_id": workout_id}, {"_id": 0})
+    return {"workout": serialize_workout(updated)}
+
+
+@api.post("/fitness/workouts/{workout_id}/complete")
+async def workouts_complete(workout_id: str, payload: CompleteWorkoutRequest,
+                            authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    workout = await db.fitness_workouts.find_one(
+        {"workout_id": workout_id, "user_id": user["user_id"]}, {"_id": 0}
+    )
+    if not workout:
+        raise HTTPException(404, "Workout not found")
+    if workout.get("status") == "completed":
+        raise HTTPException(400, "Workout already completed")
+
+    # Validate exercise IDs against catalog to avoid junk data.
+    exercises_completed = []
+    muscles_trained: set = set()
+    for e in payload.exercises_completed:
+        catalog = EXERCISE_BY_ID.get(e.exercise_id)
+        if not catalog:
+            continue
+        exercises_completed.append({
+            "exercise_id": e.exercise_id,
+            "name": catalog["name"],
+            "target_muscle": catalog["target_muscle"],
+            "sets": [s.model_dump(exclude_none=True) for s in e.sets],
+            "skipped": e.skipped,
+        })
+        if not e.skipped:
+            muscles_trained.add(catalog["target_muscle"])
+            for m in catalog.get("secondary_muscles", []):
+                muscles_trained.add(m)
+
+    # Clamp reported soreness to 0-5
+    soreness = {k: max(0, min(5, int(v))) for k, v in payload.soreness_report.items()
+                if k in MUSCLES and v is not None}
+
+    now = datetime.now(timezone.utc)
+    await db.fitness_workouts.update_one(
+        {"workout_id": workout_id},
+        {"$set": {
+            "status": "completed",
+            "completed_at": now,
+            "duration_seconds": payload.duration_seconds,
+            "exercises_completed": exercises_completed,
+            "muscles_trained": sorted(muscles_trained),
+            "soreness_report": soreness,
+        }},
+    )
+    updated = await db.fitness_workouts.find_one({"workout_id": workout_id}, {"_id": 0})
+    return {"workout": serialize_workout(updated)}
+
+
+@api.get("/fitness/workouts")
+async def workouts_history(
+    authorization: Optional[str] = Header(default=None),
+    limit: int = 20,
+) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    cursor = db.fitness_workouts.find(
+        {"user_id": user["user_id"]}, {"_id": 0}
+    ).sort("created_at", -1).limit(max(1, min(limit, 50)))
+    workouts = [serialize_workout(w) for w in await cursor.to_list(length=50)]
+    return {"workouts": workouts}
+
+
+@api.get("/fitness/workouts/{workout_id}")
+async def workouts_get(workout_id: str,
+                       authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    workout = await db.fitness_workouts.find_one(
+        {"workout_id": workout_id, "user_id": user["user_id"]}, {"_id": 0}
+    )
+    if not workout:
+        raise HTTPException(404, "Workout not found")
+    return {"workout": serialize_workout(workout)}
+
+
+@api.get("/fitness/recovery")
+async def fitness_recovery(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    recent = await _recent_workouts(user["user_id"], limit=10)
+    return {"recovery": recovery_snapshot(recent)}
+
+
+@api.post("/fitness/assessments")
+async def assessments_submit(payload: AssessmentSubmit,
+                             authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    if payload.marker not in ASSESSMENT_MARKERS:
+        raise HTTPException(400, f"marker must be one of {ASSESSMENT_MARKERS}")
+    record = payload.model_dump(exclude_none=False)
+    record.update({
+        "assessment_id": f"asm_{uuid.uuid4().hex[:12]}",
+        "user_id": user["user_id"],
+        "recorded_at": datetime.now(timezone.utc),
+    })
+    await db.fitness_assessments.insert_one(dict(record))
+    stored = await db.fitness_assessments.find_one(
+        {"assessment_id": record["assessment_id"]}, {"_id": 0}
+    )
+    stored["recorded_at"] = stored["recorded_at"].isoformat()
+    return {"assessment": stored}
+
+
+@api.get("/fitness/assessments")
+async def assessments_list(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    cursor = db.fitness_assessments.find(
+        {"user_id": user["user_id"]}, {"_id": 0}
+    ).sort("recorded_at", 1)
+    docs = await cursor.to_list(length=100)
+    for d in docs:
+        d["recorded_at"] = d["recorded_at"].isoformat() if isinstance(d.get("recorded_at"), datetime) else d.get("recorded_at")
+    return {"assessments": docs, "markers": list(ASSESSMENT_MARKERS)}
+
+
+@api.get("/fitness/progress")
+async def fitness_progress(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    user = await current_user(authorization)
+    cursor = db.fitness_assessments.find(
+        {"user_id": user["user_id"]}, {"_id": 0}
+    ).sort("recorded_at", 1)
+    assessments = await cursor.to_list(length=100)
+    baseline = next((a for a in assessments if a.get("marker") == "baseline"), None)
+    latest = assessments[-1] if assessments else None
+    # Consistency: workouts per week over the last 4 weeks.
+    since = datetime.now(timezone.utc) - timedelta(days=28)
+    completed = await db.fitness_workouts.count_documents({
+        "user_id": user["user_id"], "status": "completed", "completed_at": {"$gte": since},
+    })
+
+    def delta(field: str) -> Optional[float]:
+        if not baseline or not latest or baseline is latest:
+            return None
+        a = baseline.get(field)
+        b = latest.get(field)
+        if a is None or b is None:
+            return None
+        return round(b - a, 2)
+
+    return {
+        "baseline": baseline and {
+            **baseline,
+            "recorded_at": baseline["recorded_at"].isoformat()
+            if isinstance(baseline.get("recorded_at"), datetime) else baseline.get("recorded_at"),
+        },
+        "latest": latest and {
+            **latest,
+            "recorded_at": latest["recorded_at"].isoformat()
+            if isinstance(latest.get("recorded_at"), datetime) else latest.get("recorded_at"),
+        },
+        "deltas": {
+            "pushups_1min":   delta("pushups_1min"),
+            "squats_1min":    delta("squats_1min"),
+            "plank_seconds":  delta("plank_seconds"),
+            "run_1km_seconds": delta("run_1km_seconds"),
+            "weight_kg":      delta("weight_kg"),
+        },
+        "consistency_last_4_weeks": completed,
+        "weekly_average": round(completed / 4.0, 2),
     }
 
 

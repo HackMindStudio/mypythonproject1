@@ -154,6 +154,7 @@ class ForgeContext:
     memory: Dict[str, Any]
     subscription_tier: str
     recent_messages: List[Dict[str, str]]  # newest last: [{role, content}]
+    fitness_snapshot: Optional[Dict[str, Any]] = None
 
 
 def build_context_message(ctx: ForgeContext) -> str:
@@ -190,6 +191,35 @@ def build_context_message(ctx: ForgeContext) -> str:
         lines.append(
             f"- Note: user is on {tier['label']} tier — do not upsell in-line; be helpful within their tier."
         )
+    fitness = ctx.fitness_snapshot or {}
+    if fitness:
+        lines.append("")
+        lines.append("FITNESS SNAPSHOT (read-only, do not fabricate beyond this):")
+        active_split = fitness.get("active_split")
+        if active_split:
+            lines.append(f"- Active split: {active_split}")
+        recent = fitness.get("recent_workouts") or []
+        if recent:
+            for w in recent[:3]:
+                muscles = ", ".join(w.get("muscles") or []) or "unspecified"
+                lines.append(f"- Recent workout: {w.get('date')} — trained {muscles}")
+        else:
+            lines.append("- Recent workouts: none logged yet")
+        recovery = fitness.get("recovery") or {}
+        not_ready = [f"{m} ({v.get('hours_remaining', 0)}h)"
+                     for m, v in recovery.items() if not v.get("ready")]
+        if not_ready:
+            lines.append(f"- Recovering muscles: {', '.join(not_ready)}")
+        assessment = fitness.get("latest_assessment")
+        if assessment:
+            marker = assessment.get("marker") or "assessment"
+            bits = []
+            for k in ("pushups_1min", "squats_1min", "plank_seconds", "run_1km_seconds"):
+                v = assessment.get(k)
+                if v is not None:
+                    bits.append(f"{k}={v}")
+            if bits:
+                lines.append(f"- Latest {marker}: {', '.join(bits)}")
     return "\n".join(lines)
 
 

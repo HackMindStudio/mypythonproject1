@@ -1,0 +1,25 @@
+{
+  "summary": "Step 3 Fitness Engine — tap-through fix RE-VERIFIED end-to-end on 390x844. On fitness-preview the Start workout button now sits at y=660..714 (tab bar starts at y=773.5) — document.elementFromPoint at the button center returns fitness-start-workout-button (hitTag=DIV, ancestors=['fitness-start-workout-button','fitness-preview']), NO tab-* ancestor. A real page.mouse.click at the button center opens fitness-runner as expected. On fitness-assessment the Save assessment button sits at y=642..696 — elementFromPoint returns fitness-assessment-submit with no tab-* ancestor, and a real mouse click submits and returns to the hub. Full happy path: fitness-hub → split-picker (full_body/dumbbells/45) → generate → preview → real-tap Start workout → runner → typed reps='10' in fitness-set-input-0 → Next exercise x5 → Finish workout → fitness-complete → Back to Fitness returned to fitness-hub. Assessment happy path: baseline marker + 20/30/45/300/75 → real-tap Save → back to hub with fitness-baseline-card gone (as expected once a baseline exists). Regression clean: tab-home, tab-martial, tab-coach, tab-profile all render; Forge AI chat sends 'Say hi in one word' and receives 'Hey!' as forge-ai-message-assistant in ~2s. The scrollShell {flex:1, marginBottom:90} fix on hub/split-picker/preview/progress plus the KeyboardAvoidingView marginBottom:90 on the assessment screen is sufficient.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/test_reports/iteration_7_final.jpeg"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "FitnessEngine.tsx: styles.scrollShell {flex:1, marginBottom:90} correctly clears the 82px absolute tabBar on all ScrollView-based sub-screens (hub, split-picker, preview, progress).",
+    "AssessmentScreen KeyboardAvoidingView uses style={{ flex:1, marginBottom:90 }} — same effect and keeps keyboard behavior working."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "n/a (frontend-only re-verify; last iteration was 100% 10/10)", "frontend": "100% — all 5 requested flows PASS with REAL user taps (not JS .click)"},
+  "seed_data_creation": "Registered TEST_iter7_<ts>@example.com and TEST_iter7chat_<ts>@example.com; both onboarded as Beginner + General Fitness. Full workout logged + baseline assessment saved for the first user.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Fitness Engine Step 3 is now fully clean on frontend and backend. Preview + assessment overlays are resolved via styles.scrollShell (marginBottom:90). If future tabBar height changes, keep marginBottom >= tabBarHeight + safe-area.",
+  "rca_of_issue": "Prior HIGH bug root-caused to the outer ScrollView not reserving space for the absolutely positioned 82px tab bar rendered by BodyForgeApp. Fix in FitnessEngine.tsx adds `scrollShell: {flex:1, marginBottom:90}` and applies it to hub, split-picker, preview, progress, and the AssessmentScreen KeyboardAvoidingView, shrinking the scroll region so no primary CTA lands under the tab bar. Verified with getBoundingClientRect + elementFromPoint at 390x844."
+}

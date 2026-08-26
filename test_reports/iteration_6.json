@@ -1,0 +1,40 @@
+{
+  "summary": "Step 3 Fitness Engine — Backend 10/10 pytest cases PASSED against public preview URL, including catalog (60 exercises, 5 splits with muscles_by_day, 10 muscles, 5 equipment tiers), generator (full_body/dumbbells), Beginner difficulty gating, equipment='none' gating, start/complete lifecycle (400 on double-start & double-complete), recovery reflecting chest not-ready with 60h remaining (48h baseline + (3-1)*6h soreness), soreness clamping, cross-user isolation of /api/fitness/workouts, assessments create+list+markers, /api/fitness/progress deltas & 4-week consistency, auth-gating (401 on 5 endpoints), regression on /api/auth/me + /api/ai/config + /api/ai/conversations, and a LIVE /api/ai/chat call (returned non-empty assistant reply in <40s). Frontend: all 6 requested Fitness flows work end-to-end (hub, week-stats, baseline card, split picker + generate → preview with 6 exercises, runner with fitness-set-input-0 accepting '10', next-exercise navigation, fitness-finish-workout → fitness-complete → back to hub with the workout in history, assessment form → save → back to hub). HOWEVER a HIGH tap-through bug is present on the preview screen: fitness-start-workout-button sits at y=803..857 while the absolute tab bar occupies y=762..844, so elementFromPoint at the button center returns the Martial tab and a real tap navigates the user to the Martial screen instead of the runner. Same class of bug that was previously fixed on ForgeAICoach (paddingBottom on styles.container). JS .click() bypasses the overlay and confirms the underlying flow works. fitness-assessment-submit is also in the danger zone on smaller viewports (works, but suggested to defensively add paddingBottom to the assessment ScrollView container too).",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "FitnessEngine preview screen", "issue": "fitness-start-workout-button is overlapped by the absolute parent tab bar (Martial tab). A user tap on the CTA navigates to Martial instead of opening the runner. Reference: /app/frontend/src/screens/FitnessEngine.tsx (preview ScrollView / styles.scroll or preview container needs paddingBottom >= 90 similar to the ForgeAICoach fix in BodyForgeApp/coach).", "testID": "fitness-start-workout-button", "priority": "HIGH"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "FitnessEngine preview + assessment", "issues": ["Sub-screens should reserve paddingBottom >= 90 to clear the absolute 82px tabBar (same fix applied earlier to ForgeAICoach). Preview CTA is impacted at 390x844; assessment submit sits close to the edge too."]}
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_fitness_engine.py",
+    "/app/test_reports/pytest/iteration_6.xml",
+    "/app/test_reports/iteration_6_preview_tap_bug.jpeg",
+    "/app/test_reports/iteration_6_final.jpeg"
+  ],
+  "action_items": [
+    "Fix tap-through on FitnessEngine preview: add paddingBottom (>=90) to the preview screen's outer/scroll container (styles.scroll or the container wrapping fitness-preview + Start workout button). Verify with elementFromPoint at button center returning the button, not tab-martial.",
+    "Defensively add the same paddingBottom to fitness-assessment container and any other sub-screen that renders a primary CTA near the bottom (fitness-complete already high on the screen so probably fine, but audit)."
+  ],
+  "critical_code_review_comments": [
+    "server.py load_dotenv before importing forge_ai/fitness_engine — good.",
+    "MongoDB _id excluded everywhere via projections — no leakage in JSON responses.",
+    "Difficulty gating in fitness_engine._difficulty_allowed and equipment gating via EQUIPMENT_HIERARCHY are correct and verified by tests.",
+    "Recovery hours math matches spec (chest 48h baseline + (soreness-1)*6h per point above 1).",
+    "Assessment marker validation returns 400 for unknown markers as required."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_fitness_engine.py (new)"
+  ],
+  "success_rate": {"backend": "100% (10/10 pytest)", "frontend": "83% — 5/6 flows PASS as-is; 1/6 (preview → runner via user tap) fails due to tap-through bug (works with JS .click())"},
+  "seed_data_creation": "Registered fresh TEST_ users per suite and one TEST_fitui_* user for the UI walk-through; completed onboarding via PUT /api/profile as Beginner + General Fitness. Generated a full-body dumbbell workout, logged reps=10 on set 0, advanced through 6 exercises, finished the workout, and posted a baseline assessment (20/30/45/360/75). One completed workout is now visible in /api/fitness/workouts and history UI.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "For the preview-CTA tap-through fix, verify at 390x844: after the fix, `document.elementFromPoint(x+w/2, y+h/2)` on fitness-start-workout-button should return the button (or its inner Text) and NOT any tab-* element. Use page.keyboard.type() for RN-Web TextInputs (page.fill() also works). Backend can be fully re-validated by running `pytest /app/backend/tests/test_fitness_engine.py -v` — it uses EXPO_PUBLIC_BACKEND_URL.",
+  "rca_of_issue": "FitnessEngine preview screen: the outer ScrollView (testID=fitness-preview) contentContainerStyle does not reserve bottom padding for the 82px absolute tabBar rendered by BodyForgeApp. As a result the 'Start workout' Pressable renders at y ≈ 803-857 while the tabBar occupies y ≈ 762-844. Since the tabBar is absolutely positioned on top, hit-testing at the button center returns the tab-martial Pressable, so the user is teleported to the Martial screen. Reproduction: viewport 390x844 → Fitness → Start a workout → pick full_body/dumbbells/45 → Generate → tap 'Start workout'. Fix: mirror the ForgeAICoach fix — add `paddingBottom: 90` (or similar) to the preview ScrollView contentContainerStyle (styles.scroll / a preview-specific style). Alternate: hide the parent tabBar while a fitness sub-screen is active, or read useSafeAreaInsets + tabBarHeight."
+}
