@@ -1,0 +1,9 @@
+generator client { provider = "prisma-client-js" }
+datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+enum Role { USER ADMIN }
+enum GoalType { FAT_LOSS WEIGHT_GAIN MUSCLE_GAIN GENERAL_FITNESS RUNNING MARTIAL_ARTS }
+model User { id String @id @default(uuid()) email String @unique name String role Role @default(USER) passwordHash String? image String? createdAt DateTime @default(now()) profile Profile? progress Progress[] subscription Subscription? referralsSent Referral[] @relation("referrer") referralsReceived Referral[] @relation("referred") }
+model Profile { id String @id @default(uuid()) userId String @unique user User @relation(fields: [userId], references: [id], onDelete: Cascade) age Int? height Float? weight Float? country String? goal GoalType? experience String? diet String? }
+model Progress { id String @id @default(uuid()) userId String user User @relation(fields: [userId], references: [id], onDelete: Cascade) metric String value Float recordedAt DateTime @default(now()) }
+model Subscription { id String @id @default(uuid()) userId String @unique user User @relation(fields: [userId], references: [id], onDelete: Cascade) plan String status String createdAt DateTime @default(now()) }
+model Referral { id String @id @default(uuid()) referrerId String referredId String @unique referrer User @relation("referrer", fields: [referrerId], references: [id]) referred User @relation("referred", fields: [referredId], references: [id]) createdAt DateTime @default(now()) }

@@ -1,0 +1,21 @@
+import { MongoClient } from 'mongodb'
+import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
+import { NextResponse } from 'next/server'
+
+const client = new MongoClient(process.env.MONGO_URL)
+let db
+const getDb = async () => { if (!db) { await client.connect(); db = client.db(process.env.DB_NAME) } return db }
+const safe = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, onboarding: u.onboarding || null })
+const reply = (data, status = 200) => NextResponse.json(data, { status })
+const password = (value, salt = randomBytes(16).toString('hex')) => ({ salt, hash: scryptSync(value, salt, 64).toString('hex') })
+const valid = (value, hash, salt) => timingSafeEqual(scryptSync(value, salt, 64), Buffer.from(hash, 'hex'))
+async function userFor(request) { const token = request.cookies.get('bodyforge_session')?.value; if (!token) return null; const database = await getDb(); const session = await database.collection('sessions').findOne({ token, expiresAt: { $gt: new Date() } }); return session ? database.collection('users').findOne({ id: session.userId }) : null }
+
+export async function GET(request, { params }) { try { const route = (await params)?.path?.join('/') || ''; if (route === 'health') return reply({ ok: true, database: 'mongo-fallback', oauth: 'disabled-pending-credentials' }); if (route === 'auth/me') { const user = await userFor(request); return user ? reply({ user: safe(user) }) : reply({ user: null }, 401) } return reply({ error: 'Not found' }, 404) } catch (e) { return reply({ error: 'Service unavailable', detail: e.message }, 500) } }
+export async function POST(request, { params }) { try { const route = (await params)?.path?.join('/') || ''; const body = await request.json().catch(() => ({})); const database = await getDb()
+  if (route === 'auth/signup' || route === 'auth/login') { const email = String(body.email || '').trim().toLowerCase(); const pass = String(body.password || ''); if (!email || pass.length < 8) return reply({ error: 'Enter a valid email and an 8+ character password.' }, 400); let user = await database.collection('users').findOne({ email }); if (route === 'auth/login') { if (!user || !user.passwordHash || !valid(pass, user.passwordHash, user.passwordSalt)) return reply({ error: 'Email or password is incorrect.' }, 401) } else { if (user) return reply({ error: 'An account with this email already exists.' }, 409); const p = password(pass); user = { id: randomBytes(16).toString('hex'), email, name: body.name || email.split('@')[0], role: 'user', passwordHash: p.hash, passwordSalt: p.salt, createdAt: new Date(), onboarding: null }; await database.collection('users').insertOne(user) } const token = randomBytes(32).toString('hex'); await database.collection('sessions').insertOne({ token, userId: user.id, expiresAt: new Date(Date.now() + 2592000000) }); const response = reply({ user: safe(user) }); response.cookies.set({ name: 'bodyforge_session', value: token, httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 2592000, path: '/' }); return response }
+  if (route === 'auth/logout') { const token = request.cookies.get('bodyforge_session')?.value; if (token) await database.collection('sessions').deleteOne({ token }); const response = reply({ ok: true }); response.cookies.delete('bodyforge_session'); return response }
+  if (route === 'auth/forgot-password') return reply({ ok: true, message: 'If an account exists, reset instructions have been prepared.' })
+  if (route === 'onboarding') { const user = await userFor(request); if (!user) return reply({ error: 'Not authenticated' }, 401); const onboarding = { ...body, completedAt: new Date() }; await database.collection('users').updateOne({ id: user.id }, { $set: { onboarding, name: body.name || user.name } }); return reply({ user: safe({ ...user, onboarding, name: body.name || user.name }) }) }
+  return reply({ error: 'Not found' }, 404)
+} catch (e) { return reply({ error: 'Service unavailable', detail: e.message }, 500) } }
